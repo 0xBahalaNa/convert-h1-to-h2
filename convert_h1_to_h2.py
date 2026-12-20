@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import codecs
 import os
 import re
 import shutil
@@ -51,7 +52,7 @@ class ConversionSummary(NamedTuple):
 # CONSTANTS
 # =============================================================================
 
-DEFAULT_EXCLUDES = {".obsidian", ".git", "node_modules", ".trash", ".DS_Store"}
+DEFAULT_EXCLUDES = {".obsidian", ".git", "node_modules", ".trash", ".DS_Store", "_backups"}
 
 
 # =============================================================================
@@ -89,26 +90,35 @@ def should_exclude(path: Path, vault_root: Path, extra_excludes: set[str]) -> bo
     return False
 
 
-def find_markdown_files(vault_path: Path, extra_excludes: set[str]) -> list[Path]:
+def find_markdown_files(
+    vault_path: Path, extra_excludes: set[str], errors: list[str] | None = None
+) -> list[Path]:
     """
     Recursively find all Markdown files (.md) in the vault.
     
     Args:
         vault_path: Absolute path to the vault's root directory.
         extra_excludes: Set of additional folder names to skip.
+        errors: Collect directory scan errors here, or raise if omitted.
     
     Returns:
         A sorted list of Path objects pointing to .md files.
     """
     md_files = []
     
-    for root, dirs, files in os.walk(vault_path):
+    def report_error(error: OSError) -> None:
+        if errors is None:
+            raise error
+        errors.append(str(error))
+
+    for root, dirs, files in os.walk(vault_path, onerror=report_error):
         root_path = Path(root)
         
         # Modify dirs in-place to prevent os.walk from descending into excluded folders
         dirs[:] = [
             d for d in dirs
             if not d.startswith(".") and d not in (DEFAULT_EXCLUDES | extra_excludes)
+            and not (root_path / d).is_symlink()
         ]
         
         for filename in files:
@@ -116,7 +126,7 @@ def find_markdown_files(vault_path: Path, extra_excludes: set[str]) -> list[Path
                 continue
             
             file_path = root_path / filename
-            if not should_exclude(file_path, vault_path, extra_excludes):
+            if not file_path.is_symlink() and not should_exclude(file_path, vault_path, extra_excludes):
                 md_files.append(file_path)
     
     return sorted(md_files)
@@ -143,64 +153,41 @@ def convert_h1_to_h2(content: str) -> tuple[str, int]:
     Returns:
         Tuple of (new_content, replacement_count).
     """
-    lines = content.split("\n")
-    result_lines = []
+    # Keep the original LF, CRLF or CR separators in the odd slots.
+    parts = re.split(r"(\r\n?|\n)", content)
     replacement_count = 0
-    
-    # State tracking for protected regions
     in_frontmatter = False
-    in_code_block = False
-    code_fence_pattern = None
-    
-    # Regex: 0-3 leading spaces, then "# " (hash + space), then rest of line
-    h1_pattern = re.compile(r"^( {0,3})(# )(.*)$")
-    
-    for i, line in enumerate(lines):
-        # Handle YAML frontmatter (must start on line 0)
+    fence = None
+    fence_pattern = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+    h1_pattern = re.compile(r"^( {0,3})# ")
+
+    for i in range(0, len(parts), 2):
+        line = parts[i]
         if i == 0 and line.strip() == "---":
             in_frontmatter = True
-            result_lines.append(line)
             continue
-        
         if in_frontmatter:
-            result_lines.append(line)
             if line.strip() == "---":
                 in_frontmatter = False
             continue
-        
-        # Handle fenced code blocks
-        stripped = line.lstrip()
-        
-        if not in_code_block:
-            if stripped.startswith("```"):
-                in_code_block = True
-                code_fence_pattern = "```"
-                result_lines.append(line)
-                continue
-            elif stripped.startswith("~~~"):
-                in_code_block = True
-                code_fence_pattern = "~~~"
-                result_lines.append(line)
-                continue
-        else:
-            if stripped.startswith(code_fence_pattern):
-                in_code_block = False
-                code_fence_pattern = None
-            result_lines.append(line)
+
+        # CommonMark 4.5: a closer needs the same marker, at least as
+        # many characters and only spaces or tabs after the marker.
+        match = fence_pattern.match(line)
+        if fence is not None:
+            if match and match[1].startswith(fence) and not match[2].strip(" \t"):
+                fence = None
             continue
-        
-        # Check for H1 heading and convert to H2
-        match = h1_pattern.match(line)
         if match:
-            leading_spaces = match.group(1)
-            rest_of_line = match.group(3)
-            new_line = f"{leading_spaces}## {rest_of_line}"
-            result_lines.append(new_line)
-            replacement_count += 1
-        else:
-            result_lines.append(line)
-    
-    return "\n".join(result_lines), replacement_count
+            marker, info = match.groups()
+            if marker.startswith("~") or "`" not in info:
+                fence = marker
+            continue
+
+        parts[i], count = h1_pattern.subn(r"\1## ", line)
+        replacement_count += count
+
+    return "".join(parts), replacement_count
 
 
 # =============================================================================
@@ -218,21 +205,22 @@ def create_backup(file_path: Path, vault_root: Path) -> Path:
     Returns:
         Path to the newly created backup file.
     """
-    backup_dir = vault_root / "_backups"
-    backup_dir.mkdir(exist_ok=True)
-    
-    try:
-        rel_path = file_path.relative_to(vault_root)
-        backup_subdir = backup_dir / rel_path.parent
-        backup_subdir.mkdir(parents=True, exist_ok=True)
-    except ValueError:
-        backup_subdir = backup_dir
-    
+    backup_subdir = vault_root
+    relative = file_path.relative_to(vault_root)
+    for part in ("_backups", *relative.parent.parts):
+        backup_subdir = backup_subdir / part
+        if backup_subdir.is_symlink():
+            raise OSError(f"Refusing to back up through a symlink: {backup_subdir}")
+        backup_subdir.mkdir(exist_ok=True)
+
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_name = f"{file_path.stem}_{timestamp}{file_path.suffix}"
     backup_path = backup_subdir / backup_name
     
-    shutil.copy2(file_path, backup_path)
+    # Do not overwrite a previous backup or follow a link at the destination.
+    with file_path.open("rb") as source, backup_path.open("xb") as destination:
+        shutil.copyfileobj(source, destination)
+    shutil.copystat(file_path, backup_path)
     return backup_path
 
 
@@ -260,6 +248,7 @@ def write_file_atomic(file_path: Path, content: str, encoding: str = "utf-8") ->
     try:
         with os.fdopen(fd, "w", encoding=encoding, newline="") as f:
             f.write(content)
+        shutil.copymode(file_path, temp_path)
         Path(temp_path).replace(file_path)
     except Exception:
         try:
@@ -294,27 +283,15 @@ def process_file(
         ConversionResult with processing details.
     """
     try:
-        # Try multiple encodings
-        content = None
-        encoding_used = "utf-8"
-        
-        for encoding in ["utf-8", "utf-8-sig", "latin-1"]:
-            try:
-                with open(file_path, "r", encoding=encoding) as f:
-                    content = f.read()
-                encoding_used = encoding
-                break
-            except UnicodeDecodeError:
-                continue
-        
-        if content is None:
-            return ConversionResult(
-                file_path=file_path,
-                replacements=0,
-                modified=False,
-                error="Could not decode file with supported encodings"
-            )
-        
+        if file_path.is_symlink():
+            return ConversionResult(file_path, 0, False)
+        raw = file_path.read_bytes()
+        encoding_used = "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+        try:
+            content = raw.decode(encoding_used)
+        except UnicodeDecodeError:
+            return ConversionResult(file_path, 0, False, "Expected UTF-8 with or without a BOM")
+
         new_content, replacements = convert_h1_to_h2(content)
         
         if replacements == 0:
@@ -371,7 +348,8 @@ def run_conversion(
         print(f"Extra excludes: {', '.join(sorted(extra_excludes))}")
     print(f"{'=' * 60}\n")
     
-    md_files = find_markdown_files(vault_path, extra_excludes)
+    errors: list[str] = []
+    md_files = find_markdown_files(vault_path, extra_excludes, errors)
     print(f"Found {len(md_files)} Markdown file(s) to scan.\n")
     
     if verbose:
@@ -384,7 +362,7 @@ def run_conversion(
     
     files_changed = sum(1 for r in results if r.replacements > 0)
     total_replacements = sum(r.replacements for r in results)
-    errors = [f"{r.file_path}: {r.error}" for r in results if r.error]
+    errors.extend(f"{r.file_path}: {r.error}" for r in results if r.error)
     
     print(f"\n{'=' * 60}")
     print("SUMMARY")
@@ -400,7 +378,7 @@ def run_conversion(
         print(f"\n✅ {files_changed} file(s) modified.")
         if create_backups:
             print(f"   Backups saved to: {vault_path / '_backups'}")
-    elif files_changed == 0:
+    elif files_changed == 0 and not errors:
         print("\n✅ No H1 headings found. No changes needed.")
     
     if errors:
@@ -449,14 +427,16 @@ Safety:
     )
     
     parser.add_argument("vault_path", type=str, help="Path to the Obsidian vault root")
-    parser.add_argument("--dry-run", action="store_true", default=True,
-                        help="Preview changes without modifying (default)")
-    parser.add_argument("--write", action="store_true",
-                        help="Actually modify files")
-    parser.add_argument("--backup", action="store_true", default=True,
-                        help="Create backups before modifying (default)")
-    parser.add_argument("--no-backup", action="store_true",
-                        help="Skip creating backups")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="write", action="store_false",
+                      help="Preview changes without modifying (default)")
+    mode.add_argument("--write", action="store_true", help="Actually modify files")
+    backups = parser.add_mutually_exclusive_group()
+    backups.add_argument("--backup", action="store_true",
+                         help="Create backups before modifying (default)")
+    backups.add_argument("--no-backup", dest="backup", action="store_false",
+                         help="Skip creating backups")
+    parser.set_defaults(write=False, backup=True)
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Print per-file details")
     parser.add_argument("--exclude", type=str, default="",
@@ -475,7 +455,7 @@ Safety:
         return 1
     
     dry_run = not args.write
-    create_backups = args.backup and not args.no_backup
+    create_backups = args.backup
     extra_excludes = parse_excludes(args.exclude)
     
     summary = run_conversion(

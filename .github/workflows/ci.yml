@@ -16,3 +16,5 @@ jobs:
           python-version: "3.12"
       - name: Compile tracked Python files
         run: git ls-files '*.py' | xargs -r python -m py_compile
+      - name: Run unit tests
+        run: python -m unittest discover -v

@@ -55,6 +55,8 @@ python convert_h1_to_h2.py /path/to/vault --exclude "drafts,templates"
 | `--verbose`, `-v` | Show per-file replacement counts |
 | `--exclude "a,b"` | Comma-separated folder names to skip |
 
+Use only one of `--write` and `--dry-run`, and only one of `--backup` and `--no-backup`. Conflicting flags stop the command before it scans the vault.
+
 ## What Gets Converted
 
 | Input | Output | Changed? |
@@ -76,6 +78,8 @@ The following are always skipped:
 - `.git/`
 - `.trash/`
 - `node_modules/`
+- `_backups/`
+- Symbolic links
 
 ## Backup System
 
@@ -102,7 +106,7 @@ vault/
 
 1. **Dry-run is default** - must explicitly use `--write` to modify
 2. **Atomic writes** - temp file → rename prevents partial writes
-3. **Encoding detection** - tries UTF-8, UTF-8-BOM, Latin-1
+3. **UTF-8 only** - preserves the BOM (if present) and line endings. Invalid UTF-8 is reported and left untouched.
 4. **No silent failures** - errors are reported in summary
 5. **Idempotent** - running twice won't double-convert H2 to H3
 
@@ -130,7 +134,9 @@ Total H1 headings:  47
 ============================================================
 ```
 
-CI runs `python -m py_compile` on every tracked Python file. It is a syntax floor until this repo has tests.
+## Tests
+
+Run `python -m unittest discover -v`. CI runs the same suite after compiling the tracked Python files.
 
 ## License
 
